@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: cachix/install-nix-action@v32.1.0
-      - run: nix run github:conao3/rust-vug/f6aeff524bbfadf472210c6f85897d937d18f01e -- record check-tree --root .
+      - run: nix run github:conao3/rust-vug/0c3524e99f53b18cd8a80e719655a3ecdcc90c46 -- record check-tree --root .
   nix-output-closures:
     runs-on: ubuntu-latest
     steps:
@@ -20,7 +20,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: cachix/install-nix-action@v32.1.0
-      - run: nix build github:conao3/rust-vug/f6aeff524bbfadf472210c6f85897d937d18f01e -o vug
+      - run: nix build github:conao3/rust-vug/0c3524e99f53b18cd8a80e719655a3ecdcc90c46 -o vug
       - name: Verify changed Nix output closures
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
