@@ -31,3 +31,5 @@ jobs:
             BASE=$(git merge-base origin/master "$HEAD")
           fi
           python3 .github/scripts/nix-outputs.py record check-closure --base "$BASE" --head "$HEAD"
+
+# gate test 2
