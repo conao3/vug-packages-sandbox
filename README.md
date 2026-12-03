@@ -1,7 +1,45 @@
-# vug packages sandbox
+# vug-packages
 
-Use this small package tree to exercise the vug merge policy with fork pull requests. It contains hello, make, musl, binutils, and the bootstrap seed from vug-packages. Its CI runs the record tree validator.
+The public package registry for [vug](https://github.com/conao3/rust-vug).
+Every record is deterministic Starlark: it is evaluated without I/O, network,
+environment variables, time, randomness or processes, and may only `load()`
+`//lib/*.star` and modules of its own package.
 
-Run `nix develop --command make check` to validate the tree, or `nix run` from the repository root. See the vug gate README for the end-to-end acceptance procedure.
+```text
+lib/
+  records.star
+packages/
+  im/imagemagick/
+    package.star
+    versions/
+      7.1.2-35.star
+```
 
-The imported package records and seed retain the upstream license in `LICENSE.records`. Repository tooling is licensed under Apache-2.0.
+`package.star` exports `PACKAGE`; `versions/<version>.star` exports
+`RECORD`. Almost every record is a `nix-output` reference to an output of a
+pinned Nixpkgs revision that cache.nixos.org already serves:
+
+```python
+load("//lib/records.star", "nix_output")
+
+RECORD = nix_output(
+    version = "7.1.2-35",
+    nixpkgs_rev = "2786a2a72088ecf32aea5b3ec52099e6a7cff78f",
+    nix_attribute = ["imagemagick"],
+    outputs = ["out"],
+)
+```
+
+The few packages that Nixpkgs cannot serve are public `overlay` records
+(`overlay_record` in `lib/records.star`). Private exceptions never enter this
+repository; see [docs/records.md](docs/records.md).
+
+Check the tree with:
+
+```console
+$ nix run github:conao3/rust-vug -- record check-tree --root .
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for adding a package and
+[docs/cache-measurement.md](docs/cache-measurement.md) for the cache and
+review measurements.
