@@ -1,4 +1,4 @@
-name: Check tree
+name: CI
 on:
   push:
     branches: [master]
@@ -10,7 +10,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
+      - uses: cachix/install-nix-action@v32.1.0
+      - run: nix run github:conao3/rust-vug/f6aeff524bbfadf472210c6f85897d937d18f01e -- record check-tree --root .
+  nix-output-closures:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: cachix/install-nix-action@v32.1.0
-      - run: nix develop --command make check
+      - run: nix build github:conao3/rust-vug/f6aeff524bbfadf472210c6f85897d937d18f01e -o vug
+      - name: Verify changed Nix output closures
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.sha }}
+          VUG: vug/bin/vug
+        run: |
+          if [[ "$BASE" == 0000000000000000000000000000000000000000 ]]; then
+            BASE=$(git merge-base origin/master "$HEAD")
+          fi
+          python3 .github/scripts/nix-outputs.py record check-closure --base "$BASE" --head "$HEAD"
