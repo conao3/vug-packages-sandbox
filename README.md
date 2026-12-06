@@ -1,5 +1,8 @@
 # vug-packages
 
+> [!NOTE]
+> **Project status**: `vug-packages-sandbox` is no longer under active development. This repository remains public as a reference; see [Three Walls I Hit Building vug, a Custom Environment Manager on Nix, in 16 Days](https://s.conao3.com/blog/2026/126d56) for the measured results behind this decision.
+
 The public package registry for [vug](https://github.com/conao3/rust-vug).
 Every record is deterministic Starlark: it is evaluated without I/O, network,
 environment variables, time, randomness or processes, and may only `load()`
