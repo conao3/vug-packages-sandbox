@@ -22,7 +22,7 @@ packages/
 `RECORD`. Almost every record is a `nix-output` reference to an output of a
 pinned Nixpkgs revision that cache.nixos.org already serves:
 
-```python
+```starlark
 load("//lib/records.star", "nix_output")
 
 RECORD = nix_output(

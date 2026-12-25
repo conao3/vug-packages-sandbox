@@ -1,16 +1,17 @@
 import argparse
 import base64
 import json
+import os
 import re
 import ssl
 import subprocess
 import sys
-import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from urllib.error import URLError
+from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, build_opener
 
 CACHE = "https://cache.nixos.org"
@@ -21,6 +22,8 @@ STORE_PATH = re.compile(rf"/nix/store/[{NIX32}]{{32}}-[A-Za-z0-9+._?=-]+")
 NAR_HASH = re.compile(rf"sha256:[01][{NIX32}]{{51}}")
 ATTRIBUTE = re.compile(r"[A-Za-z0-9_+'-]+(?:\.[A-Za-z0-9_+'-]+)*")
 OUTPUT = re.compile(r"[a-z0-9][a-z0-9+._-]{0,63}")
+VERSION_RECORD = re.compile(r"packages/[^/]+/[^/]+/versions/[^/]+\.star")
+ATTEMPTS = 3
 TLS = ssl.create_default_context()
 
 
@@ -29,18 +32,29 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def fetch_narinfo(path):
+    url = f"{CACHE}/{Path(path).name[:32]}.narinfo"
+    for attempt in range(1, ATTEMPTS + 1):
+        try:
+            with build_opener(NoRedirect(), HTTPSHandler(context=TLS)).open(
+                url, timeout=30
+            ) as response:
+                return response.read(65537)
+        except OSError as error:
+            permanent = (
+                isinstance(error, HTTPError) and error.code < 500 and error.code != 429
+            )
+            if permanent or attempt == ATTEMPTS:
+                error.add_note(path)
+                raise
+        time.sleep(2 ** (attempt - 1))
+
+
 @lru_cache(maxsize=16384)
 def narinfo(path):
     if not STORE_PATH.fullmatch(path):
         raise ValueError(f"invalid Nix store path: {path}")
-    try:
-        with build_opener(NoRedirect(), HTTPSHandler(context=TLS)).open(
-            f"{CACHE}/{Path(path).name[:32]}.narinfo", timeout=30
-        ) as response:
-            data = response.read(65537)
-    except URLError as error:
-        error.add_note(path)
-        raise
+    data = fetch_narinfo(path)
     if len(data) > 65536:
         raise ValueError(f"{path}: oversized narinfo")
     fields = {}
@@ -137,10 +151,6 @@ def run(*command):
     return subprocess.check_output(command, text=True)
 
 
-def run(*command):
-    return subprocess.check_output(command, text=True)
-
-
 def evaluated(root):
     vug = os.environ.get("VUG", "vug")
     result = subprocess.run(
@@ -149,14 +159,33 @@ def evaluated(root):
         text=True,
         check=False,
     )
-    report = json.loads(result.stdout)
+    try:
+        report = json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise ValueError(
+            f"{vug} exited with {result.returncode} without a JSON report: "
+            f"{result.stderr.strip()}"
+        ) from error
     if result.returncode != 0 or report["Errors"]:
         raise ValueError("\n".join(report["Errors"]) or result.stderr)
     return {
         path: record
         for path, record in report["Records"].items()
-        if re.fullmatch(r"packages/[^/]+/[^/]+/versions/[^/]+\.star", path)
+        if VERSION_RECORD.fullmatch(path)
     }
+
+
+def nix_outputs(records):
+    """Select the records that cache.nixos.org serves; overlays are not there."""
+    selected = {
+        path: record
+        for path, record in records.items()
+        if record["build"]["kind"] == "nix-output"
+    }
+    for path in sorted(records.keys() - selected.keys()):
+        kind = records[path]["build"]["kind"]
+        print(f"{path}: skipped, {kind} record", file=sys.stderr)
+    return selected
 
 
 def nix_string(value):
@@ -216,31 +245,41 @@ def changed(args, records):
         "git", "rev-parse", "--verify", "--end-of-options", f"{args.head}^{{commit}}"
     ).strip()
     files = run(
-        "git", "diff", "--name-only", "--diff-filter=ACMRT", "-z", base, head, "--"
+        "git", "diff", "--name-only", "--no-renames", "-z", base, head, "--"
     ).split("\0")
     if any(path.startswith("lib/") for path in files):
         return records
-    return {path: records[path] for path in files if path in records}
+    # Versions may load any other module of their own package.
+    packages = {
+        tuple(path.split("/")[:3])
+        for path in files
+        if path.startswith("packages/") and not VERSION_RECORD.fullmatch(path)
+    }
+    return {
+        path: record
+        for path, record in records.items()
+        if path in files or tuple(path.split("/")[:3]) in packages
+    }
 
 
 def check_closure(args, cache):
-    records = changed(args, evaluated("."))
-    failed = False
+    records = nix_outputs(changed(args, evaluated(".")))
+    failed = 0
     for path, outputs in sorted(store_paths(records).items()):
         try:
             for output in outputs.values():
                 if not STORE_PATH.fullmatch(output):
                     raise ValueError(f"invalid store path {output}")
             print(f"{path}: {len(cache.closure(outputs.values()))} signed cache paths")
-        except (OSError, ValueError, URLError) as error:
+        except (OSError, ValueError) as error:
             print(f"{path}: {error}", *getattr(error, "__notes__", []), file=sys.stderr)
-            failed = True
-    print(f"Verified {len(records)} Nix output records")
+            failed += 1
+    print(f"Verified {len(records) - failed} of {len(records)} Nix output records")
     return 254 if failed else 0
 
 
 def measure(args, cache):
-    records = evaluated(".")
+    records = nix_outputs(evaluated("."))
     generations = []
     union = set()
     for revision in args.nixpkgs_rev or ["records"]:

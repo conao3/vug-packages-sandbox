@@ -8,8 +8,10 @@ patches or dependencies: `vug record lock` resolves the store paths with
 `nix eval` at that revision and verifies every closure entry against the
 substituters and keys of the user's `trust.toml`.
 
-CI runs `nix-outputs.py record check-closure` on the changed version
-records (every record when `lib/` changes). It evaluates the records with
+CI runs `nix-outputs.py record check-closure` on the changed `nix-output`
+version records: every record when `lib/` changes, and every version of a
+package when any of its other files changes. `overlay` records are skipped
+because cache.nixos.org does not serve them. It evaluates the records with
 `vug record check-tree --evaluated`, resolves the outputs at their pinned
 revision and checks that every path of the closure has a valid
 `cache.nixos.org-1` signature.

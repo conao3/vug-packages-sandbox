@@ -1,0 +1,216 @@
+import importlib.util
+import io
+import os
+import subprocess
+import unittest
+from argparse import Namespace
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import mock
+from urllib.error import HTTPError, URLError
+
+SCRIPT = Path(__file__).resolve().parents[1] / "nix-outputs.py"
+SPEC = importlib.util.spec_from_file_location("nix_outputs", SCRIPT)
+nix_outputs = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(nix_outputs)
+
+REV = "2786a2a72088ecf32aea5b3ec52099e6a7cff78f"
+STORE = "/nix/store/" + "a" * 32 + "-hello"
+HELLO_1 = "packages/he/hello/versions/1.star"
+HELLO_2 = "packages/he/hello/versions/2.star"
+FLAC = "packages/fl/flac/versions/1.star"
+
+
+def record(kind="nix-output", **build):
+    return {
+        "build": {
+            "kind": kind,
+            "nix_system": "x86_64-linux",
+            "nixpkgs_rev": REV,
+            "nix_attribute": ["hello"],
+            "outputs": ["out"],
+            **build,
+        }
+    }
+
+
+class ChangedTest(unittest.TestCase):
+    def select(self, files, records=(HELLO_1, HELLO_2, FLAC)):
+        def git(*args):
+            return subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    *args,
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+        previous = os.getcwd()
+        with TemporaryDirectory() as directory:
+            os.chdir(directory)
+            try:
+                git("init", "-q")
+                for path in {*files, HELLO_1, "packages/he/hello/old.star"}:
+                    Path(path).parent.mkdir(parents=True, exist_ok=True)
+                    Path(path).write_text("before\n")
+                git("add", ".")
+                git("commit", "-qm", "base")
+                base = git("rev-parse", "HEAD")
+                for path, text in files.items():
+                    if text is None:
+                        Path(path).unlink()
+                    else:
+                        Path(path).write_text(text)
+                git("add", "-A")
+                git("commit", "-qm", "head")
+                args = Namespace(base=base, head="HEAD")
+                return set(nix_outputs.changed(args, {p: record() for p in records}))
+            finally:
+                os.chdir(previous)
+
+    def test_version_change_selects_that_version(self):
+        self.assertEqual(self.select({HELLO_1: "after\n"}), {HELLO_1})
+
+    def test_library_change_selects_every_record(self):
+        self.assertEqual(
+            self.select({"lib/records.star": "after\n"}), {HELLO_1, HELLO_2, FLAC}
+        )
+
+    def test_package_module_change_selects_every_version_of_the_package(self):
+        self.assertEqual(
+            self.select({"packages/he/hello/common.star": "after\n"}),
+            {HELLO_1, HELLO_2},
+        )
+
+    def test_package_module_deletion_selects_every_version_of_the_package(self):
+        self.assertEqual(
+            self.select({"packages/he/hello/old.star": None}), {HELLO_1, HELLO_2}
+        )
+
+    def test_version_deletion_selects_nothing(self):
+        self.assertEqual(self.select({HELLO_2: None}, (HELLO_1, FLAC)), set())
+
+    def test_documentation_change_selects_nothing(self):
+        self.assertEqual(self.select({"docs/records.md": "after\n"}), set())
+
+
+class EvaluatedTest(unittest.TestCase):
+    def evaluate(self, stdout, stderr="", returncode=0):
+        result = subprocess.CompletedProcess([], returncode, stdout, stderr)
+        with mock.patch.object(nix_outputs.subprocess, "run", return_value=result):
+            return nix_outputs.evaluated(".")
+
+    def test_missing_report_shows_stderr(self):
+        with self.assertRaisesRegex(ValueError, "exited with 2 .*unknown option"):
+            self.evaluate("", "error: unknown option\n", 2)
+
+    def test_reported_errors_are_raised(self):
+        with self.assertRaisesRegex(ValueError, "bad record"):
+            self.evaluate('{"Errors": ["bad record"]}', returncode=254)
+
+    def test_only_version_records_are_returned(self):
+        report = '{"Errors": [], "Records": {"packages/he/hello/package.star": {}, "%s": {}}}'
+        self.assertEqual(self.evaluate(report % HELLO_1), {HELLO_1: {}})
+
+
+class StorePathsTest(unittest.TestCase):
+    def test_invalid_input_never_reaches_nix(self):
+        for build in (
+            {"nix_attribute": ["a.b"]},
+            {"nix_attribute": ["${x}"]},
+            {"outputs": ["Out"]},
+            {"nixpkgs_rev": "master"},
+        ):
+            with (
+                self.subTest(build),
+                mock.patch.object(nix_outputs, "run") as run,
+                self.assertRaises(ValueError),
+            ):
+                nix_outputs.store_paths({HELLO_1: record(**build)})
+            run.assert_not_called()
+
+
+class FetchTest(unittest.TestCase):
+    def fetch(self, *outcomes):
+        opener = mock.Mock()
+        opener.open.side_effect = outcomes
+        with (
+            mock.patch.object(nix_outputs, "build_opener", return_value=opener),
+            mock.patch.object(nix_outputs.time, "sleep"),
+        ):
+            try:
+                return nix_outputs.fetch_narinfo(STORE), opener.open.call_count
+            except OSError as error:
+                self.assertEqual(error.__notes__, [STORE])
+                return error, opener.open.call_count
+
+    def http_error(self, code):
+        error = HTTPError("https://cache.nixos.org", code, "error", {}, None)
+        self.addCleanup(error.close)
+        return error
+
+    def test_transient_failures_are_retried(self):
+        for error in (self.http_error(503), URLError("reset"), TimeoutError()):
+            with self.subTest(error):
+                data = self.fetch(error, io.BytesIO(b"narinfo"))
+                self.assertEqual(data, (b"narinfo", 2))
+
+    def test_missing_path_is_not_retried(self):
+        error, calls = self.fetch(self.http_error(404))
+        self.assertEqual((error.code, calls), (404, 1))
+
+    def test_attempts_are_bounded(self):
+        _, calls = self.fetch(*[TimeoutError()] * 5)
+        self.assertEqual(calls, nix_outputs.ATTEMPTS)
+
+
+class CheckClosureTest(unittest.TestCase):
+    def check(self, records, cache):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        paths = {path: {"out": STORE} for path in records}
+        with (
+            mock.patch.object(nix_outputs, "evaluated", return_value=records),
+            mock.patch.object(nix_outputs, "changed", side_effect=lambda _, r: r),
+            mock.patch.object(
+                nix_outputs,
+                "store_paths",
+                side_effect=lambda r: {path: paths[path] for path in r},
+            ),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            status = nix_outputs.check_closure(Namespace(), cache)
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def test_summary_excludes_failures(self):
+        cache = mock.Mock()
+        cache.closure.side_effect = [{STORE}, ValueError("missing signature")]
+        status, stdout, stderr = self.check(
+            {HELLO_1: record(), HELLO_2: record()}, cache
+        )
+        self.assertEqual(status, 254)
+        self.assertIn("Verified 1 of 2 Nix output records", stdout)
+        self.assertIn(f"{HELLO_2}: missing signature", stderr)
+
+    def test_overlay_is_reported_as_skipped(self):
+        cache = mock.Mock()
+        cache.closure.return_value = {STORE}
+        status, stdout, stderr = self.check(
+            {HELLO_1: record(), FLAC: record("overlay")}, cache
+        )
+        self.assertEqual(status, 0)
+        self.assertIn("Verified 1 of 1 Nix output records", stdout)
+        self.assertIn(f"{FLAC}: skipped, overlay record", stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

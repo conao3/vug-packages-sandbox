@@ -2,7 +2,8 @@
 
 A change adds or updates exactly one package: the files under
 `packages/<shard>/<name>/` and nothing else. `<shard>` is the first two
-characters of the name. The record format is specified in
+characters of the name (a one-character name is followed by an
+underscore). The record format is specified in
 [docs/record.md](https://github.com/conao3/rust-vug/blob/master/docs/record.md)
 and [docs/records.md](docs/records.md).
 
@@ -22,8 +23,15 @@ and [docs/records.md](docs/records.md).
 
    ```console
    $ nix run github:conao3/rust-vug -- record check-tree --root .
-   $ VUG=vug python3 .github/scripts/nix-outputs.py record check-closure --base origin/master --head HEAD
+   $ nix build github:conao3/rust-vug -o vug
+   $ VUG=vug/bin/vug python3 .github/scripts/nix-outputs.py record check-closure --base origin/master --head HEAD
    ```
+
+A change to `.github/scripts/` also runs its offline tests:
+
+```console
+$ python3 -m unittest discover -s .github/scripts/tests
+```
 
 ## Review
 
