@@ -1,10 +1,13 @@
 import importlib.util
 import io
 import os
+import socketserver
 import subprocess
+import threading
 import unittest
 from argparse import Namespace
 from contextlib import redirect_stderr, redirect_stdout
+from http.client import BadStatusLine, IncompleteRead
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
@@ -161,7 +164,9 @@ class FetchTest(unittest.TestCase):
     def test_transient_failures_are_retried(self):
         for error in (self.http_error(503), URLError("reset"), TimeoutError()):
             with self.subTest(error):
-                data = self.fetch(error, io.BytesIO(b"narinfo"))
+                response = io.BytesIO(b"narinfo")
+                response.length = None
+                data = self.fetch(error, response)
                 self.assertEqual(data, (b"narinfo", 2))
 
     def test_missing_path_is_not_retried(self):
@@ -171,6 +176,69 @@ class FetchTest(unittest.TestCase):
     def test_attempts_are_bounded(self):
         _, calls = self.fetch(*[TimeoutError()] * 5)
         self.assertEqual(calls, nix_outputs.ATTEMPTS)
+
+
+class BrokenResponseTest(unittest.TestCase):
+    def serve(self, *responses):
+        pending = list(responses)
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                while self.rfile.readline().strip():
+                    pass
+                self.wfile.write(pending.pop(0))
+
+        server = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,))
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        for patch in (
+            mock.patch.object(
+                nix_outputs, "CACHE", f"http://127.0.0.1:{server.server_address[1]}"
+            ),
+            mock.patch.dict(os.environ, {"no_proxy": "*"}),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        sleep = mock.patch.object(nix_outputs.time, "sleep")
+        self.addCleanup(sleep.stop)
+        return sleep.start(), pending
+
+    BROKEN = (
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort", IncompleteRead),
+        (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\nshort",
+            IncompleteRead,
+        ),
+        (b"garbage\r\n\r\n", BadStatusLine),
+    )
+
+    def test_broken_response_is_retried(self):
+        good = b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nnarinfo"
+        for broken, _ in self.BROKEN:
+            with self.subTest(broken):
+                sleep, _ = self.serve(broken, good)
+                self.assertEqual(nix_outputs.fetch_narinfo(STORE), b"narinfo")
+                self.assertEqual(sleep.mock_calls, [mock.call(1)])
+
+    def test_broken_responses_are_bounded(self):
+        for broken, expected in self.BROKEN:
+            with self.subTest(broken):
+                sleep, pending = self.serve(*[broken] * (nix_outputs.ATTEMPTS + 1))
+                with self.assertRaises(expected) as raised:
+                    nix_outputs.fetch_narinfo(STORE)
+                self.assertEqual(raised.exception.__notes__, [STORE])
+                self.assertEqual(sleep.mock_calls, [mock.call(1), mock.call(2)])
+                self.assertEqual(len(pending), 1)
+
+    def test_oversized_body_is_cut_without_retry(self):
+        size = 70000
+        head = f"HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n".encode()
+        sleep, _ = self.serve(head + b"a" * size)
+        self.assertEqual(len(nix_outputs.fetch_narinfo(STORE)), 65537)
+        sleep.assert_not_called()
 
 
 class CheckClosureTest(unittest.TestCase):
@@ -201,6 +269,16 @@ class CheckClosureTest(unittest.TestCase):
         self.assertIn("Verified 1 of 2 Nix output records", stdout)
         self.assertIn(f"{HELLO_2}: missing signature", stderr)
 
+    def test_broken_response_fails_only_its_record(self):
+        cache = mock.Mock()
+        cache.closure.side_effect = [IncompleteRead(b"short", 4), {STORE}]
+        status, stdout, stderr = self.check(
+            {HELLO_1: record(), HELLO_2: record()}, cache
+        )
+        self.assertEqual(status, 254)
+        self.assertIn("Verified 1 of 2 Nix output records", stdout)
+        self.assertIn(f"{HELLO_1}: IncompleteRead", stderr)
+
     def test_overlay_is_reported_as_skipped(self):
         cache = mock.Mock()
         cache.closure.return_value = {STORE}
@@ -210,6 +288,22 @@ class CheckClosureTest(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertIn("Verified 1 of 1 Nix output records", stdout)
         self.assertIn(f"{FLAC}: skipped, overlay record", stderr)
+
+
+class MainTest(unittest.TestCase):
+    def test_broken_response_exits_without_traceback(self):
+        error = IncompleteRead(b"short", 4)
+        error.add_note(STORE)
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(nix_outputs, "measure", side_effect=error),
+            mock.patch.object(
+                nix_outputs.sys, "argv", ["nix-outputs.py", "record", "measure"]
+            ),
+            redirect_stderr(stderr),
+        ):
+            self.assertEqual(nix_outputs.main(), 254)
+        self.assertIn(STORE, stderr.getvalue())
 
 
 if __name__ == "__main__":

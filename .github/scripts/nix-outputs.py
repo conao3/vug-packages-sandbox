@@ -9,6 +9,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
+from http.client import HTTPException, IncompleteRead
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.error import HTTPError
@@ -39,8 +40,12 @@ def fetch_narinfo(path):
             with build_opener(NoRedirect(), HTTPSHandler(context=TLS)).open(
                 url, timeout=30
             ) as response:
-                return response.read(65537)
-        except OSError as error:
+                data = response.read(65537)
+                # read(amt) returns a truncated Content-Length body silently.
+                if response.length and len(data) < 65537:
+                    raise IncompleteRead(data, response.length)
+                return data
+        except (HTTPException, OSError) as error:
             permanent = (
                 isinstance(error, HTTPError) and error.code < 500 and error.code != 429
             )
@@ -271,7 +276,7 @@ def check_closure(args, cache):
                 if not STORE_PATH.fullmatch(output):
                     raise ValueError(f"invalid store path {output}")
             print(f"{path}: {len(cache.closure(outputs.values()))} signed cache paths")
-        except (OSError, ValueError) as error:
+        except (HTTPException, OSError, ValueError) as error:
             print(f"{path}: {error}", *getattr(error, "__notes__", []), file=sys.stderr)
             failed += 1
     print(f"Verified {len(records) - failed} of {len(records)} Nix output records")
@@ -337,7 +342,13 @@ def main():
     try:
         with TemporaryDirectory() as directory:
             return args.operation(args, Cache(directory))
-    except (KeyError, OSError, ValueError, subprocess.CalledProcessError) as error:
+    except (
+        HTTPException,
+        KeyError,
+        OSError,
+        ValueError,
+        subprocess.CalledProcessError,
+    ) as error:
         print(error, *getattr(error, "__notes__", []), file=sys.stderr)
         return 254
 
